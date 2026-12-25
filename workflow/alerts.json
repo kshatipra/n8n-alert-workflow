@@ -1,0 +1,265 @@
+{
+  "id": "alertWorkflow001",
+  "name": "Alert routing",
+  "active": false,
+  "nodes": [
+    {
+      "id": "webhook",
+      "name": "Alert arrives",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "webhookId": "alert",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "alert",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "check",
+      "name": "Check alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Decides where an alert goes. The Switch node after this one follows \"route\".\nconst alert = $input.first().json.body ?? {};\nconst levels = { critical: 'on-call', warning: 'mailbox', info: 'ignore' };\n\nfunction answer(route, result, code = 200) {\n  return [{ json: { route, result, code, key, source: alert.source, message: alert.message } }];\n}\n\nconst key = `${alert.source}|${alert.level}|${alert.message}`;\nconst isText = (value) => typeof value === 'string' && value.trim() !== '';\n\nif (!isText(alert.source) || !isText(alert.message) || !Object.hasOwn(levels, alert.level)) {\n  return answer('invalid', 'needs source, message and level (critical, warning or info)', 400);\n}\n\n// The same alert again within 10 minutes is not sent a second time.\nconst sent = $getWorkflowStaticData('global').sent ?? {};\nif (Date.now() - (sent[key] ?? 0) < 10 * 60 * 1000) {\n  return answer('ignore', 'ignored, already sent');\n}\n\nconst route = levels[alert.level];\nreturn answer(route, route === 'ignore' ? 'ignored, only info' : `sent to ${route}`);"
+      }
+    },
+    {
+      "id": "switch",
+      "name": "Where to?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "on-call",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "on-call",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "on-call"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "mailbox",
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "mailbox",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "mailbox"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      }
+    },
+    {
+      "id": "Send to on-call",
+      "name": "Send to on-call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "http://receiver:8090/on-call",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `${$json.source}: ${$json.message}` }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      }
+    },
+    {
+      "id": "Send to mailbox",
+      "name": "Send to mailbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "http://receiver:8090/mailbox",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `${$json.source}: ${$json.message}` }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      }
+    },
+    {
+      "id": "remember",
+      "name": "Remember it",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        140
+      ],
+      "parameters": {
+        "jsCode": "// Runs only after the message was delivered, so a failed alert is tried again next time.\nconst { key, result, code } = $('Check alert').first().json;\nconst data = $getWorkflowStaticData('global');\nconst tenMinutesAgo = Date.now() - 10 * 60 * 1000;\n\n// Forget old alerts, otherwise this list grows forever.\ndata.sent = Object.fromEntries(\n  Object.entries(data.sent ?? {}).filter(([, time]) => time > tenMinutesAgo));\ndata.sent[key] = Date.now();\n\nreturn [{ json: { result, code } }];"
+      }
+    },
+    {
+      "id": "respond",
+      "name": "Answer the sender",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        280
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ result: $json.result }) }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Alert arrives": {
+      "main": [
+        [
+          {
+            "node": "Check alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check alert": {
+      "main": [
+        [
+          {
+            "node": "Where to?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Where to?": {
+      "main": [
+        [
+          {
+            "node": "Send to on-call",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send to mailbox",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Answer the sender",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to on-call": {
+      "main": [
+        [
+          {
+            "node": "Remember it",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to mailbox": {
+      "main": [
+        [
+          {
+            "node": "Remember it",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remember it": {
+      "main": [
+        [
+          {
+            "node": "Answer the sender",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
